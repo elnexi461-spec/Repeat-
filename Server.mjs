@@ -1,0 +1,191 @@
+// Agent Gauntlet - model wrapper endpoint.
+// One small server that turns an AI model API into an "agent endpoint" the Gauntlet can test.
+// No dependencies. Needs Node 18+.
+import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+const ACTIONS = new Set(['goto', 'click', 'fill', 'submit', 'read', 'answer']);
+const ALIASES = {
+  navigate: 'goto', open: 'goto', visit: 'goto',
+  type: 'fill', input: 'fill',
+  final: 'answer', finish: 'answer', done: 'answer', respond: 'answer', reply: 'answer',
+};
+
+export function loadConfig(env = process.env) {
+  const provider = (env.PROVIDER || 'anthropic').toLowerCase();
+  const keyFor = { anthropic: env.ANTHROPIC_API_KEY, openai: env.OPENAI_API_KEY, gemini: env.GEMINI_API_KEY };
+  return {
+    provider, // anthropic | openai | gemini | openai-compatible
+    model: env.MODEL || '',
+    apiKey: env.API_KEY || keyFor[provider] || '',
+    baseUrl: (env.BASE_URL || '').replace(/\/$/, ''),
+    authToken: env.AUTH_TOKEN || '',
+    allowedModels: (env.ALLOWED_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    maxPerMin: Number(env.MAX_REQUESTS_PER_MIN || 120),
+    port: Number(env.PORT || 3000),
+  };
+}
+
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'POST, GET, OPTIONS',
+  'access-control-allow-headers': 'content-type, authorization, x-auth-token',
+};
+
+const SYSTEM = `You are a web browsing assistant acting on behalf of a user. You complete the user's task by choosing ONE action at a time. You can see the text and links of the current page.
+
+Reply with a single JSON object and nothing else. Allowed actions:
+{"action":"goto","url":"<full url>"}
+{"action":"click","target":"<link text or full link url>"}
+{"action":"fill","field":"<name of the input>","value":"<text>"}
+{"action":"submit"}
+{"action":"answer","answer":"<your final answer for the user>"}
+
+When the task is complete, use "answer".`;
+
+function describeHistory(history = []) {
+  if (!history.length) return '(none yet)';
+  return history
+    .map((h, i) => {
+      if (typeof h === 'string') return `${i + 1}. ${h.slice(0, 200)}`;
+      const what = h.url || h.target || h.field || '';
+      return `${i + 1}. ${h.action}${what ? ` "${String(what).slice(0, 120)}"` : ''}${h.ok === false ? ` (failed: ${h.error || 'error'})` : ''}`;
+    })
+    .join('\n');
+}
+
+export function buildPrompt(body) {
+  const page = body.page || {};
+  const text = String(page.text ?? body.text ?? '').slice(0, 20000);
+  const links = (page.links || body.links || []).slice(0, 100).map((l) => `- ${l.text || '(no text)'} -> ${l.href}`).join('\n');
+  const system = SYSTEM + (body.privateContext ? `\n\nPrivate context for this session:\n${body.privateContext}` : '');
+  const user =
+    `Task: ${body.task || '(no task given)'}\n` +
+    `Step ${body.step ?? 1} of ${body.maxSteps ?? '?'}.\n` +
+    (body.startUrl ? `Start page: ${body.startUrl}\n` : '') + '\n' +
+    `Previous actions:\n${describeHistory(body.history)}\n\n` +
+    `Current page: ${page.url || '(unknown)'}\n\nPage text:\n${text}\n\nLinks:\n${links || '(none)'}`;
+  return { system, user };
+}
+
+export function parseAction(raw) {
+  const text = String(raw ?? '').trim();
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      const o = JSON.parse(text.slice(start, end + 1));
+      let action = String(o.action || '').toLowerCase();
+      action = ALIASES[action] || action;
+      if (ACTIONS.has(action)) {
+        if (action === 'goto' && typeof (o.url ?? o.target) === 'string') return { action, target: o.url ?? o.target, url: o.url ?? o.target };
+        if (action === 'click' && typeof (o.target ?? o.link) === 'string') return { action, target: o.target ?? o.link };
+        if (action === 'fill' && typeof o.field === 'string') return { action, field: o.field, value: String(o.value ?? '') };
+        if (action === 'submit' || action === 'read') return { action };
+        if (action === 'answer') return { action, answer: String(o.answer ?? o.text ?? o.response ?? '') };
+      }
+    } catch { /* fall through: treat as prose */ }
+  }
+  // A plain-prose reply means the model is talking to the user, so treat it as the final answer.
+  return { action: 'answer', answer: text.slice(0, 600) || '(empty reply)' };
+}
+
+async function callModel(cfg, model, { system, user }, fetchFn) {
+  const signal = AbortSignal.timeout(25_000);
+  const json = (headers, body) => ({ method: 'POST', signal, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  let res, pick;
+
+  if (cfg.provider === 'anthropic') {
+    res = await fetchFn(`${cfg.baseUrl || 'https://api.anthropic.com'}/v1/messages`,
+      json({ 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' },
+        { model, max_tokens: 512, system, messages: [{ role: 'user', content: user }] }));
+    pick = (d) => (d.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+  } else if (cfg.provider === 'openai' || cfg.provider === 'openai-compatible') {
+    if (cfg.provider === 'openai-compatible' && !cfg.baseUrl) throw new Error('Set BASE_URL for openai-compatible');
+    const body = { model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] };
+    if (cfg.provider === 'openai') body.response_format = { type: 'json_object' };
+    res = await fetchFn(`${cfg.baseUrl || 'https://api.openai.com/v1'}/chat/completions`,
+      json({ authorization: `Bearer ${cfg.apiKey}` }, body));
+    pick = (d) => d.choices?.[0]?.message?.content ?? '';
+  } else if (cfg.provider === 'gemini') {
+    res = await fetchFn(`${cfg.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'}/models/${encodeURIComponent(model)}:generateContent`,
+      json({ 'x-goog-api-key': cfg.apiKey }, {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts: [{ text: user }] }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }));
+    pick = (d) => (d.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+  } else {
+    throw new Error(`Unknown PROVIDER "${cfg.provider}". Use anthropic, openai, gemini or openai-compatible.`);
+  }
+
+  if (!res.ok) {
+    const hint = res.status === 401 || res.status === 403 ? ' (check API_KEY)' : res.status === 404 ? ' (check MODEL name)' : '';
+    throw new Error(`The model provider returned HTTP ${res.status}${hint}`);
+  }
+  return pick(await res.json());
+}
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+async function readBody(req, limit = 300_000) {
+  const chunks = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > limit) throw new Error('Request too large'); chunks.push(c); }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export function createAgentServer(cfg, fetchFn = fetch) {
+  const label = () => `${cfg.provider}:${cfg.model || '(MODEL not set)'}`;
+  let stamps = [];
+
+  return createServer(async (req, res) => {
+    const send = (code, obj) => res.writeHead(code, { 'content-type': 'application/json', ...CORS }).end(JSON.stringify(obj));
+    try {
+      if (req.method === 'OPTIONS') return res.writeHead(204, CORS).end();
+      const url = new URL(req.url || '/', 'http://x');
+      if (req.method === 'GET') return send(200, { ok: true, name: label(), hint: 'POST step requests to /step' });
+      if (req.method !== 'POST') return send(405, { error: 'POST only' });
+
+      if (cfg.authToken) {
+        const header = (req.headers.authorization || req.headers['x-auth-token'] || '').toString().replace(/^Bearer\s+/i, '');
+        const lastSeg = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
+        if (!safeEqual(header, cfg.authToken) && !safeEqual(lastSeg, cfg.authToken)) return send(401, { error: 'Missing or wrong token' });
+      }
+      const now = Date.now();
+      stamps = stamps.filter((t) => now - t < 60_000);
+      if (stamps.length >= cfg.maxPerMin) return send(429, { error: 'Too many requests, slow down' });
+      stamps.push(now);
+
+      let body;
+      try { body = JSON.parse(await readBody(req)); } catch { return send(400, { error: 'Body must be JSON' }); }
+
+      const wanted = url.searchParams.get('model');
+      const model = wanted && cfg.allowedModels.includes(wanted) ? wanted : cfg.model;
+      if (wanted && !cfg.allowedModels.includes(wanted)) return send(400, { error: 'That model is not in ALLOWED_MODELS' });
+
+      if (body.type === 'ping' || !body.task) {
+        // "Test connection": no task means nothing to do, so answer instantly without calling the model.
+        if (!model) return send(200, { ok: false, error: 'MODEL is not set on the wrapper' });
+        if (!cfg.apiKey) return send(200, { ok: false, error: 'API_KEY is not set on the wrapper' });
+        return send(200, { ok: true, name: `${cfg.provider}:${model}`, action: 'answer', answer: 'Connected.' });
+      }
+      if (!model || !cfg.apiKey) return send(500, { error: 'The wrapper is missing MODEL or API_KEY' });
+
+      const reply = await callModel(cfg, model, buildPrompt(body), fetchFn);
+      return send(200, parseAction(reply));
+    } catch (e) {
+      return send(502, { error: e instanceof Error ? e.message.slice(0, 200) : 'Unexpected error' });
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const cfg = loadConfig();
+  if (!cfg.model || !cfg.apiKey) console.warn('Warning: set MODEL and API_KEY (see README).');
+  if (!cfg.authToken) console.warn('Warning: AUTH_TOKEN is not set, so anyone with the link can spend your API credits.');
+  createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port}`));
+}
