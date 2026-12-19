@@ -245,6 +245,3 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!cfg.authToken) console.warn('Warning: AUTH_TOKEN is not set, so anyone with the link can spend your API credits.');
   createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port}`));
 }
-fg.authToken) console.warn('Warning: AUTH_TOKEN is not set, so anyone with the link can spend your API credits.');
-  createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port}`));
-}
