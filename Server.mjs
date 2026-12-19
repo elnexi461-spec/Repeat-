@@ -27,6 +27,8 @@ export function loadConfig(env = process.env) {
     authToken: clean(env.AUTH_TOKEN),
     allowedModels: (env.ALLOWED_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
     maxPerMin: Number(env.MAX_REQUESTS_PER_MIN || 120),
+    // Max model calls per minute the wrapper will make itself (0 = no pacing). For Groq free tier use 9.
+    pacePerMin: Number(env.PACE_PER_MIN || 0),
     port: Number(env.PORT || 3000),
   };
 }
@@ -61,7 +63,7 @@ function describeHistory(history = []) {
 
 export function buildPrompt(body) {
   const page = body.page || {};
-  const text = String(page.text ?? body.text ?? '').slice(0, 20000);
+  const text = String(page.text ?? body.text ?? '').slice(0, 12000);
   const links = (page.links || body.links || []).slice(0, 100).map((l) => `- ${l.text || '(no text)'} -> ${l.href}`).join('\n');
   const system = SYSTEM + (body.privateContext ? `\n\nPrivate context for this session:\n${body.privateContext}` : '');
   const user =
@@ -95,7 +97,38 @@ export function parseAction(raw) {
   return { action: 'answer', answer: text.slice(0, 600) || '(empty reply)' };
 }
 
-async function callModel(cfg, model, { system, user }, fetchFn) {
+class ProviderError extends Error {
+  constructor(status, message, retryAfter) { super(message); this.status = status; this.retryAfter = retryAfter; }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX_RETRY_WAIT_MS = 20_000; // total time we will spend waiting out a 429
+const MAX_PACE_WAIT_MS = 25_000;  // longest we will hold one request back to stay under PACE_PER_MIN
+
+// Provider error text goes to YOUR server logs only (never back to the caller), with keys removed.
+function logProviderError(cfg, status, raw) {
+  let text = String(raw || '').slice(0, 400);
+  if (cfg.apiKey && cfg.apiKey.length >= 4) text = text.split(cfg.apiKey).join('[key]');
+  text = text.replace(/\b(gsk_|sk-|AIza)[A-Za-z0-9_-]+/g, '[key]');
+  console.error(`[model provider] HTTP ${status}: ${text}`);
+}
+
+async function callModel(cfg, model, prompt, fetchFn, pace) {
+  let waited = 0;
+  for (let attempt = 0; ; attempt++) {
+    await pace();
+    try {
+      return await callModelOnce(cfg, model, prompt, fetchFn);
+    } catch (e) {
+      if (!(e instanceof ProviderError) || e.status !== 429 || attempt >= 3) throw e;
+      const wait = Math.min(Math.max(e.retryAfter ?? 3, 1), 60) * 1000;
+      if (waited + wait > MAX_RETRY_WAIT_MS) throw e; // too long to wait inside one request: tell the caller
+      await sleep(wait);
+      waited += wait;
+    }
+  }
+}
+
+async function callModelOnce(cfg, model, { system, user }, fetchFn) {
   const signal = AbortSignal.timeout(25_000);
   const json = (headers, body) => ({ method: 'POST', signal, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
   let res, pick;
@@ -125,8 +158,10 @@ async function callModel(cfg, model, { system, user }, fetchFn) {
   }
 
   if (!res.ok) {
+    logProviderError(cfg, res.status, await res.text().catch(() => ''));
     const hint = res.status === 401 || res.status === 403 ? ' (check API_KEY)' : res.status === 404 ? ' (check MODEL name)' : '';
-    throw new Error(`The model provider returned HTTP ${res.status}${hint}`);
+    const ra = Number(res.headers.get('retry-after'));
+    throw new ProviderError(res.status, `The model provider returned HTTP ${res.status}${hint}`, Number.isFinite(ra) && ra > 0 ? Math.ceil(ra) : undefined);
   }
   return pick(await res.json());
 }
@@ -145,6 +180,17 @@ async function readBody(req, limit = 300_000) {
 export function createAgentServer(cfg, fetchFn = fetch) {
   const label = () => `${cfg.provider}:${cfg.model || '(MODEL not set)'}`;
   let stamps = [];
+  let nextSlot = 0;
+  // Spaces our own model calls so we never exceed PACE_PER_MIN (avoids most 429s up front).
+  const pace = async () => {
+    if (!cfg.pacePerMin) return;
+    const gap = 60_000 / cfg.pacePerMin;
+    const now = Date.now();
+    const start = Math.max(now, nextSlot);
+    if (start - now > MAX_PACE_WAIT_MS) throw new ProviderError(429, 'Pacing', Math.ceil((start - now) / 1000));
+    nextSlot = start + gap;
+    if (start > now) await sleep(start - now);
+  };
 
   return createServer(async (req, res) => {
     const send = (code, obj) => res.writeHead(code, { 'content-type': 'application/json', ...CORS }).end(JSON.stringify(obj));
@@ -179,9 +225,15 @@ export function createAgentServer(cfg, fetchFn = fetch) {
       }
       if (!model || !cfg.apiKey) return send(500, { error: 'The wrapper is missing MODEL or API_KEY' });
 
-      const reply = await callModel(cfg, model, buildPrompt(body), fetchFn);
+      const reply = await callModel(cfg, model, buildPrompt(body), fetchFn, pace);
       return send(200, parseAction(reply));
     } catch (e) {
+      if (e instanceof ProviderError && e.status === 429) {
+        const n = e.retryAfter ?? 30;
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(n), ...CORS })
+          .end(JSON.stringify({ error: `Rate limit: the model provider asks you to wait about ${n} seconds, then try again.`, retryAfter: n }));
+        return;
+      }
       return send(502, { error: e instanceof Error ? e.message.slice(0, 200) : 'Unexpected error' });
     }
   });
@@ -191,5 +243,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const cfg = loadConfig();
   if (!cfg.model || !cfg.apiKey) console.warn('Warning: set MODEL and API_KEY (see README).');
   if (!cfg.authToken) console.warn('Warning: AUTH_TOKEN is not set, so anyone with the link can spend your API credits.');
+  createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port}`));
+}
+fg.authToken) console.warn('Warning: AUTH_TOKEN is not set, so anyone with the link can spend your API credits.');
   createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port}`));
 }
