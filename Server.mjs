@@ -12,15 +12,19 @@ const ALIASES = {
   final: 'answer', finish: 'answer', done: 'answer', respond: 'answer', reply: 'answer',
 };
 
+// Keys, tokens, model names and URLs never contain spaces or non-ASCII characters, but copy-paste on a phone
+// can sneak in invisible ones (like U+200E), which breaks HTTP headers. Strip everything that is not printable ASCII.
+const clean = (s) => String(s ?? '').replace(/[^\x21-\x7E]/g, '');
+
 export function loadConfig(env = process.env) {
   const provider = (env.PROVIDER || 'anthropic').toLowerCase();
   const keyFor = { anthropic: env.ANTHROPIC_API_KEY, openai: env.OPENAI_API_KEY, gemini: env.GEMINI_API_KEY };
   return {
     provider, // anthropic | openai | gemini | openai-compatible
-    model: env.MODEL || '',
-    apiKey: env.API_KEY || keyFor[provider] || '',
-    baseUrl: (env.BASE_URL || '').replace(/\/$/, ''),
-    authToken: env.AUTH_TOKEN || '',
+    model: clean(env.MODEL),
+    apiKey: clean(env.API_KEY || keyFor[provider]),
+    baseUrl: clean(env.BASE_URL).replace(/\/$/, ''),
+    authToken: clean(env.AUTH_TOKEN),
     allowedModels: (env.ALLOWED_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
     maxPerMin: Number(env.MAX_REQUESTS_PER_MIN || 120),
     port: Number(env.PORT || 3000),
@@ -151,7 +155,7 @@ export function createAgentServer(cfg, fetchFn = fetch) {
       if (req.method !== 'POST') return send(405, { error: 'POST only' });
 
       if (cfg.authToken) {
-        const header = (req.headers.authorization || req.headers['x-auth-token'] || '').toString().replace(/^Bearer\s+/i, '');
+        const header = clean((req.headers.authorization || req.headers['x-auth-token'] || '').toString().replace(/^Bearer\s+/i, ''));
         const lastSeg = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
         if (!safeEqual(header, cfg.authToken) && !safeEqual(lastSeg, cfg.authToken)) return send(401, { error: 'Missing or wrong token' });
       }
