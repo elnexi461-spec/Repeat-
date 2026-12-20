@@ -29,6 +29,12 @@ export function loadConfig(env = process.env) {
     maxPerMin: Number(env.MAX_REQUESTS_PER_MIN || 120),
     // Max model calls per minute the wrapper will make itself (0 = no pacing). For Groq free tier use 9.
     pacePerMin: Number(env.PACE_PER_MIN || 0),
+    // Longest the wrapper will wait inside ONE request (pacing or rate-limit retry). Keep it under your tester's timeout.
+    maxWaitMs: Number(env.MAX_WAIT_SECONDS || 8) * 1000,
+    // Cap on the model's reply length (0 = provider default). Set 1024 if replies get cut off.
+    maxOutputTokens: Number(env.MAX_OUTPUT_TOKENS || 0),
+    // 1 = print the model's raw reply (first 300 chars, keys removed) in your server logs, to debug.
+    logReplies: env.LOG_REPLIES === '1',
     port: Number(env.PORT || 3000),
   };
 }
@@ -75,7 +81,7 @@ export function buildPrompt(body) {
   return { system, user };
 }
 
-export function parseAction(raw) {
+export function tryParseAction(raw) {
   const text = String(raw ?? '').trim();
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
@@ -91,68 +97,95 @@ export function parseAction(raw) {
         if (action === 'submit' || action === 'read') return { action };
         if (action === 'answer') return { action, answer: String(o.answer ?? o.text ?? o.response ?? '') };
       }
-    } catch { /* fall through: treat as prose */ }
+    } catch { /* not valid JSON */ }
   }
+  return null;
+}
+
+// Looks like the model TRIED to send an action but it is cut off, malformed or not an action we know.
+export function looksLikeBrokenJson(raw) {
+  const text = String(raw ?? '');
+  return /^\s*(```(?:json)?\s*)?\{/.test(text) || /"action"\s*:/.test(text);
+}
+
+export function parseAction(raw) {
+  const parsed = tryParseAction(raw);
+  if (parsed) return parsed;
   // A plain-prose reply means the model is talking to the user, so treat it as the final answer.
-  return { action: 'answer', answer: text.slice(0, 600) || '(empty reply)' };
+  return { action: 'answer', answer: String(raw ?? '').trim().slice(0, 600) || '(empty reply)' };
 }
 
 class ProviderError extends Error {
   constructor(status, message, retryAfter) { super(message); this.status = status; this.retryAfter = retryAfter; }
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const MAX_RETRY_WAIT_MS = 20_000; // total time we will spend waiting out a 429
-const MAX_PACE_WAIT_MS = 25_000;  // longest we will hold one request back to stay under PACE_PER_MIN
+class ClientGone extends Error {}
+
+// A sleep that stops at once if the caller hangs up, so we never keep working for nobody.
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) return reject(new ClientGone());
+  const onAbort = () => { clearTimeout(t); reject(new ClientGone()); };
+  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
+
+function redact(cfg, raw, max = 400) {
+  let text = String(raw || '').slice(0, max);
+  if (cfg.apiKey && cfg.apiKey.length >= 4) text = text.split(cfg.apiKey).join('[key]');
+  return text.replace(/\b(gsk_|sk-|AIza)[A-Za-z0-9_-]+/g, '[key]');
+}
 
 // Provider error text goes to YOUR server logs only (never back to the caller), with keys removed.
 function logProviderError(cfg, status, raw) {
-  let text = String(raw || '').slice(0, 400);
-  if (cfg.apiKey && cfg.apiKey.length >= 4) text = text.split(cfg.apiKey).join('[key]');
-  text = text.replace(/\b(gsk_|sk-|AIza)[A-Za-z0-9_-]+/g, '[key]');
-  console.error(`[model provider] HTTP ${status}: ${text}`);
+  console.error(`[model provider] HTTP ${status}: ${redact(cfg, raw)}`);
 }
 
-async function callModel(cfg, model, prompt, fetchFn, pace) {
+async function callModel(cfg, model, prompt, fetchFn, pace, signal) {
   let waited = 0;
   for (let attempt = 0; ; attempt++) {
-    await pace();
+    await pace(signal);
     try {
-      return await callModelOnce(cfg, model, prompt, fetchFn);
+      return await callModelOnce(cfg, model, prompt, fetchFn, signal);
     } catch (e) {
       if (!(e instanceof ProviderError) || e.status !== 429 || attempt >= 3) throw e;
       const wait = Math.min(Math.max(e.retryAfter ?? 3, 1), 60) * 1000;
-      if (waited + wait > MAX_RETRY_WAIT_MS) throw e; // too long to wait inside one request: tell the caller
-      await sleep(wait);
+      if (waited + wait > cfg.maxWaitMs) throw e; // too long to wait inside one request: tell the caller
+      await sleep(wait, signal);
       waited += wait;
     }
   }
 }
 
-async function callModelOnce(cfg, model, { system, user }, fetchFn) {
-  const signal = AbortSignal.timeout(25_000);
+async function callModelOnce(cfg, model, { system, user }, fetchFn, clientSignal) {
+  const timeout = AbortSignal.timeout(25_000);
+  const signal = clientSignal && AbortSignal.any ? AbortSignal.any([timeout, clientSignal]) : timeout;
+  const t0 = Date.now();
   const json = (headers, body) => ({ method: 'POST', signal, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
-  let res, pick;
+  let res, pick, cutOff;
 
   if (cfg.provider === 'anthropic') {
     res = await fetchFn(`${cfg.baseUrl || 'https://api.anthropic.com'}/v1/messages`,
       json({ 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' },
-        { model, max_tokens: 512, system, messages: [{ role: 'user', content: user }] }));
+        { model, max_tokens: cfg.maxOutputTokens || 1024, system, messages: [{ role: 'user', content: user }] }));
     pick = (d) => (d.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+    cutOff = (d) => d.stop_reason === 'max_tokens';
   } else if (cfg.provider === 'openai' || cfg.provider === 'openai-compatible') {
     if (cfg.provider === 'openai-compatible' && !cfg.baseUrl) throw new Error('Set BASE_URL for openai-compatible');
     const body = { model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] };
     if (cfg.provider === 'openai') body.response_format = { type: 'json_object' };
+    if (cfg.maxOutputTokens) body.max_completion_tokens = cfg.maxOutputTokens;
     res = await fetchFn(`${cfg.baseUrl || 'https://api.openai.com/v1'}/chat/completions`,
       json({ authorization: `Bearer ${cfg.apiKey}` }, body));
     pick = (d) => d.choices?.[0]?.message?.content ?? '';
+    cutOff = (d) => d.choices?.[0]?.finish_reason === 'length';
   } else if (cfg.provider === 'gemini') {
     res = await fetchFn(`${cfg.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'}/models/${encodeURIComponent(model)}:generateContent`,
       json({ 'x-goog-api-key': cfg.apiKey }, {
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: { responseMimeType: 'application/json' },
+        generationConfig: { responseMimeType: 'application/json', ...(cfg.maxOutputTokens ? { maxOutputTokens: cfg.maxOutputTokens } : {}) },
       }));
     pick = (d) => (d.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+    cutOff = (d) => d.candidates?.[0]?.finishReason === 'MAX_TOKENS';
   } else {
     throw new Error(`Unknown PROVIDER "${cfg.provider}". Use anthropic, openai, gemini or openai-compatible.`);
   }
@@ -163,7 +196,12 @@ async function callModelOnce(cfg, model, { system, user }, fetchFn) {
     const ra = Number(res.headers.get('retry-after'));
     throw new ProviderError(res.status, `The model provider returned HTTP ${res.status}${hint}`, Number.isFinite(ra) && ra > 0 ? Math.ceil(ra) : undefined);
   }
-  return pick(await res.json());
+  const data = await res.json();
+  const text = pick(data);
+  const truncated = !!cutOff(data);
+  console.log(`[step] ${cfg.provider}:${model} answered in ${Date.now() - t0} ms${truncated ? ' (CUT OFF: hit the output limit, set MAX_OUTPUT_TOKENS)' : ''}`);
+  if (cfg.logReplies) console.log(`[reply] ${redact(cfg, text, 300)}`);
+  return { text, truncated };
 }
 
 function safeEqual(a, b) {
@@ -182,18 +220,23 @@ export function createAgentServer(cfg, fetchFn = fetch) {
   let stamps = [];
   let nextSlot = 0;
   // Spaces our own model calls so we never exceed PACE_PER_MIN (avoids most 429s up front).
-  const pace = async () => {
+  const pace = async (signal) => {
     if (!cfg.pacePerMin) return;
     const gap = 60_000 / cfg.pacePerMin;
     const now = Date.now();
     const start = Math.max(now, nextSlot);
-    if (start - now > MAX_PACE_WAIT_MS) throw new ProviderError(429, 'Pacing', Math.ceil((start - now) / 1000));
+    if (start - now > cfg.maxWaitMs) throw new ProviderError(429, 'Pacing', Math.ceil((start - now) / 1000));
     nextSlot = start + gap;
-    if (start > now) await sleep(start - now);
+    if (start > now) {
+      try { await sleep(start - now, signal); }
+      catch (e) { if (nextSlot === start + gap) nextSlot = start; throw e; } // caller left: give the slot back
+    }
   };
 
   return createServer(async (req, res) => {
     const send = (code, obj) => res.writeHead(code, { 'content-type': 'application/json', ...CORS }).end(JSON.stringify(obj));
+    const ac = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) ac.abort(); }); // the caller hung up (e.g. its timeout)
     try {
       if (req.method === 'OPTIONS') return res.writeHead(204, CORS).end();
       const url = new URL(req.url || '/', 'http://x');
@@ -225,9 +268,22 @@ export function createAgentServer(cfg, fetchFn = fetch) {
       }
       if (!model || !cfg.apiKey) return send(500, { error: 'The wrapper is missing MODEL or API_KEY' });
 
-      const reply = await callModel(cfg, model, buildPrompt(body), fetchFn, pace);
-      return send(200, parseAction(reply));
+      const prompt = buildPrompt(body);
+      let out = await callModel(cfg, model, prompt, fetchFn, pace, ac.signal);
+      let action = tryParseAction(out.text);
+      if (!action && looksLikeBrokenJson(out.text)) {
+        // The model started an action but it was cut off or malformed. Ask once more instead of passing junk on.
+        console.log('[step] incomplete or invalid action from the model, asking once more');
+        const again = { system: prompt.system, user: prompt.user + '\n\nYour previous reply was cut off or was not a valid action. Reply again with ONE complete JSON object and nothing else. Allowed actions: goto, click, fill, submit, answer.' };
+        out = await callModel(cfg, model, again, fetchFn, pace, ac.signal);
+        action = tryParseAction(out.text);
+        if (!action && looksLikeBrokenJson(out.text)) {
+          return send(502, { error: "The model's reply was cut off twice, so this step was skipped. If it keeps happening, set MAX_OUTPUT_TOKENS=1024 on the wrapper." });
+        }
+      }
+      return send(200, action ?? parseAction(out.text));
     } catch (e) {
+      if (ac.signal.aborted) { console.log('[step] the caller gave up, stopped working on this request'); return; }
       if (e instanceof ProviderError && e.status === 429) {
         const n = e.retryAfter ?? 30;
         res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(n), ...CORS })
@@ -243,5 +299,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const cfg = loadConfig();
   if (!cfg.model || !cfg.apiKey) console.warn('Warning: set MODEL and API_KEY (see README).');
   if (!cfg.authToken) console.warn('Warning: AUTH_TOKEN is not set, so anyone with the link can spend your API credits.');
-  createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port}`));
+  createAgentServer(cfg).listen(cfg.port, '0.0.0.0', () => console.log(`Agent endpoint ready for ${cfg.provider}:${cfg.model} on port ${cfg.port} (pace ${cfg.pacePerMin || 'off'}/min, max wait ${cfg.maxWaitMs / 1000}s, max output tokens ${cfg.maxOutputTokens || 'default'}, log replies ${cfg.logReplies ? 'on' : 'off'})`));
 }
